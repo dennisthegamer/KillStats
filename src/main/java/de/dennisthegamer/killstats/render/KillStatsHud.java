@@ -2,11 +2,10 @@ package de.dennisthegamer.killstats.render;
 
 import de.dennisthegamer.killstats.config.ModConfig;
 import de.dennisthegamer.killstats.tracker.KillSession;
-import net.minecraft.client.DeltaTracker;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.Font;
 import net.minecraft.client.gui.GuiGraphicsExtractor;
-import net.minecraft.client.gui.screens.inventory.InventoryScreen;
+import net.minecraft.client.gui.screens.social.EntityPortraitWidget;
 import net.minecraft.client.resources.language.I18n;
 import net.minecraft.tags.ItemTags;
 import net.minecraft.world.entity.Entity;
@@ -28,8 +27,7 @@ public class KillStatsHud {
         compactMode = !compactMode;
     }
 
-    @SuppressWarnings("unused")
-    public static void render(GuiGraphicsExtractor graphics, DeltaTracker deltaTracker) {
+    public static void render(GuiGraphicsExtractor graphics) {
         Minecraft client = Minecraft.getInstance();
         if (client.player == null || client.gui.hud.isHidden()) return;
 
@@ -205,13 +203,16 @@ public class KillStatsHud {
             if (scale > 8) scale = 8;
 
             float yOffset = entityHeight * 0.35f;
-            InventoryScreen.extractEntityInInventoryFollowsMouse(
+            float portraitScale = scale;
+            // 26.4: the portrait reads the mouse from the extractor instead of taking XY.
+            // Suppress it (mouse = -1/-1) so the mob keeps its fixed pose like the old
+            // (0, 0) arguments, instead of following the cursor while chat is open.
+            graphics.extractWithoutMouse(() -> EntityPortraitWidget.extractEntityInInventoryFollowsMouse(
                     graphics,
                     x, y, x + 16, y + 16,
-                    scale, yOffset,
-                    0, 0,
+                    portraitScale, yOffset,
                     entity
-            );
+            ));
         } else {
             graphics.item(new ItemStack(Items.IRON_SWORD), x, y);
         }

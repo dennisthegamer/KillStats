@@ -18,11 +18,19 @@ KillStats is a lightweight, client-side Fabric mod that tracks your entity kills
 
 ## Requirements
 
-- **Minecraft**: 26.2
-- **Fabric Loader**: 0.19.2 or higher
-- **Fabric API**: Required
-- **Java**: 25 or higher
-- **ModMenu** + **YACL**: Optional (for the in-game config screen)
+There is a separate download for every Minecraft version – pick the file that matches your game version and mod loader.
+
+| Minecraft | Fabric | NeoForge | Java |
+|---|:---:|:---:|:---:|
+| 26.4 | ✅ | — | 25+ |
+| 26.3 | ✅ | — | 25+ |
+| 26.2 | ✅ | — | 25+ |
+| 26.1 – 26.1.2 | ✅ | — | 25+ |
+
+- **Fabric API** – required on Fabric
+- **YACL** (YetAnotherConfigLib) – optional, adds the in-game config screen
+- **Mod Menu** – optional, Fabric only: opens the config screen from the mod list
+- **Server** – client-side only, not needed on the server
 
 ## Installation
 

@@ -1,15 +1,26 @@
-# Automatically create GitHub releases with build artifacts
+# Automatically create a GitHub release with the build artifacts
 # for every push to this branch.
 #
 # The branch list must name THIS branch: a push runs the workflow file from the
-# ref that was pushed, so a copy still listing mc26.1 never fires on mc26.2.
+# ref that was pushed, so a copy still listing mc26.3 never fires on mc26.4.
+#
+# Guards (each one turns the run RED instead of publishing something wrong):
+#   - the release tag must not exist yet  -> an existing release is never overwritten,
+#                                            bump mod_version before pushing again
+#   - CHANGELOG.md must have a "## [<mod_version>]" section
+#   - the exact jars named in `files:` must exist and be readable zips
+#     (the release action silently skips missing files and would publish an EMPTY release)
 
 name: Release
 
 on:
   push:
     branches:
-      - mc26.3
+      - mc26.4
+
+defaults:
+  run:
+    shell: bash
 
 jobs:
   build:
@@ -18,8 +29,10 @@ jobs:
     outputs:
       mod_version: ${{ steps.version.outputs.mod_version }}
       minecraft_version: ${{ steps.version.outputs.minecraft_version }}
+      minecraft_range: ${{ steps.version.outputs.minecraft_range }}
       fabric_api_version: ${{ steps.version.outputs.fabric_api_version }}
       loader_version: ${{ steps.version.outputs.loader_version }}
+      tag_name: ${{ steps.version.outputs.tag_name }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -27,15 +40,44 @@ jobs:
       - name: Extract version information
         id: version
         run: |
-          VERSION=$(grep '^mod_version=' gradle.properties | cut -d'=' -f2)
-          MC_VERSION=$(grep '^minecraft_version=' gradle.properties | cut -d'=' -f2)
-          FABRIC_VERSION=$(grep '^fabric_version=' gradle.properties | cut -d'=' -f2)
-          LOADER_VERSION=$(grep '^loader_version=' gradle.properties | cut -d'=' -f2)
-          echo "mod_version=$VERSION" >> $GITHUB_OUTPUT
-          echo "minecraft_version=$MC_VERSION" >> $GITHUB_OUTPUT
-          echo "fabric_api_version=$FABRIC_VERSION" >> $GITHUB_OUTPUT
-          echo "loader_version=$LOADER_VERSION" >> $GITHUB_OUTPUT
-          echo "Extracted versions: mod=$VERSION, minecraft=$MC_VERSION, fabric=$FABRIC_VERSION, loader=$LOADER_VERSION"
+          prop() { grep "^$1=" gradle.properties | head -n1 | cut -d'=' -f2- | tr -d '\r'; }
+          VERSION=$(prop mod_version)
+          MC_VERSION=$(prop minecraft_version)
+          MC_RANGE=$(prop minecraft_range)
+          FABRIC_VERSION=$(prop fabric_version)
+          LOADER_VERSION=$(prop loader_version)
+          for v in VERSION MC_VERSION MC_RANGE FABRIC_VERSION LOADER_VERSION; do
+            if [ -z "${!v}" ]; then
+              echo "::error::$v is empty - check gradle.properties"
+              exit 1
+            fi
+          done
+          TAG="v${VERSION}-mc${MC_VERSION}"
+          {
+            echo "mod_version=$VERSION"
+            echo "minecraft_version=$MC_VERSION"
+            echo "minecraft_range=$MC_RANGE"
+            echo "fabric_api_version=$FABRIC_VERSION"
+            echo "loader_version=$LOADER_VERSION"
+            echo "tag_name=$TAG"
+          } >> "$GITHUB_OUTPUT"
+          echo "Extracted versions: mod=$VERSION, minecraft=$MC_VERSION, range=$MC_RANGE, fabric-api=$FABRIC_VERSION, loader=$LOADER_VERSION, tag=$TAG"
+
+      - name: Refuse to overwrite an existing release
+        env:
+          TAG: ${{ steps.version.outputs.tag_name }}
+        run: |
+          if git ls-remote --exit-code --tags origin "refs/tags/$TAG" > /dev/null; then
+            echo "::error::Tag $TAG already exists - bump mod_version in gradle.properties (and CHANGELOG.md) before releasing again."
+            exit 1
+          else
+            rc=$?
+            if [ "$rc" -ne 2 ]; then
+              echo "::error::git ls-remote failed (exit $rc) - cannot verify that $TAG is new."
+              exit 1
+            fi
+          fi
+          echo "Tag $TAG is new."
 
       - name: Validate Gradle wrapper
         uses: gradle/actions/wrapper-validation@v4
@@ -57,6 +99,7 @@ jobs:
         with:
           name: build-artifacts-${{ steps.version.outputs.mod_version }}
           path: build/libs/
+          if-no-files-found: error
           retention-days: 7
 
   release:
@@ -65,6 +108,14 @@ jobs:
     runs-on: ubuntu-24.04
     permissions:
       contents: write
+    env:
+      MOD_VERSION: ${{ needs.build.outputs.mod_version }}
+      MC_VERSION: ${{ needs.build.outputs.minecraft_version }}
+      MC_RANGE: ${{ needs.build.outputs.minecraft_range }}
+      FABRIC_API_VERSION: ${{ needs.build.outputs.fabric_api_version }}
+      LOADER_VERSION: ${{ needs.build.outputs.loader_version }}
+      JAR: build/libs/killstats-fabric-${{ needs.build.outputs.mod_version }}+mc${{ needs.build.outputs.minecraft_range }}.jar
+      SOURCES_JAR: build/libs/killstats-fabric-${{ needs.build.outputs.mod_version }}+mc${{ needs.build.outputs.minecraft_range }}-sources.jar
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -78,78 +129,110 @@ jobs:
           path: build/libs/
 
       - name: Extract changelog for version
-        id: changelog
         run: |
-          VERSION="${{ needs.build.outputs.mod_version }}"
-          CHANGELOG=$(awk "/## \[$VERSION\]/{flag=1; next} /## \[.*\]/{flag=0} flag" docs/CHANGELOG.md | sed '/^$/d')
-
-          if [ -z "$CHANGELOG" ]; then
-            echo "Warning: No CHANGELOG entry found for version $VERSION"
-            CHANGELOG="No changelog entry available for this version."
+          # Only the "## [<version>]" section of CHANGELOG.md, up to the next "## [" heading,
+          # with leading/trailing blank lines trimmed.
+          tr -d '\r' < CHANGELOG.md | awk -v v="$MOD_VERSION" '
+            index($0, "## [" v "]") == 1 { f = 1; next }
+            f && /^## \[/ { exit }
+            f { buf[++n] = $0 }
+            END {
+              s = 1; while (s <= n && buf[s] ~ /^[[:space:]]*$/) s++
+              e = n; while (e >= s && buf[e] ~ /^[[:space:]]*$/) e--
+              for (i = s; i <= e; i++) print buf[i]
+            }' > changelog_section.md
+          if [ ! -s changelog_section.md ]; then
+            echo "::error::No '## [$MOD_VERSION]' section in CHANGELOG.md"
+            exit 1
           fi
-
-          {
-            echo 'changelog<<EOF'
-            echo "$CHANGELOG"
-            echo 'EOF'
-          } >> $GITHUB_OUTPUT
+          cat changelog_section.md
 
       - name: Get commits since last release
-        id: commits
         run: |
           LAST_TAG=$(git describe --tags --abbrev=0 2>/dev/null || echo "")
           if [ -z "$LAST_TAG" ]; then
-            echo "No previous tag found, including all commits"
-            COMMITS=$(git log --pretty=format:"- %s (%h)" --no-merges | head -20)
+            echo "No previous tag found, including the last 20 commits"
+            COMMITS=$(git log -n 20 --pretty=format:"- %s (%h)" --no-merges)
           else
             echo "Last tag: $LAST_TAG"
-            COMMITS=$(git log $LAST_TAG..HEAD --pretty=format:"- %s (%h)" --no-merges)
+            COMMITS=$(git log "$LAST_TAG..HEAD" --pretty=format:"- %s (%h)" --no-merges)
           fi
+          if [ -z "$COMMITS" ]; then
+            COMMITS="- No new commits since ${LAST_TAG:-the start}"
+          fi
+          echo "$COMMITS" > commits.md
+          cat commits.md
 
-          {
-            echo 'commits<<EOF'
-            echo "$COMMITS"
-            echo 'EOF'
-          } >> $GITHUB_OUTPUT
+      - name: Verify release artifacts
+        # Without this check the job creates an EMPTY release: the release action
+        # skips missing files silently and still reports success.
+        run: |
+          missing=0
+          for f in "$JAR" "$SOURCES_JAR"; do
+            if [ ! -s "$f" ]; then
+              echo "::error::Release artifact missing: $f"
+              missing=1
+            elif ! unzip -tq "$f" > /dev/null; then
+              echo "::error::Release artifact is not a readable jar: $f"
+              missing=1
+            fi
+          done
+          if [ "$missing" -eq 0 ]; then
+            FMJ=$(unzip -p "$JAR" fabric.mod.json | tr -d '\r') || FMJ=""
+            if ! grep -q "\"version\": *\"${MOD_VERSION}+mc${MC_RANGE}\"" <<< "$FMJ"; then
+              echo "::error::fabric.mod.json in $JAR does not carry version ${MOD_VERSION}+mc${MC_RANGE}"
+              missing=1
+            fi
+          fi
+          if [ "$missing" -ne 0 ]; then
+            echo "Actually built:"
+            find build/libs -name "*.jar" | sed "s/^/  /"
+            exit 1
+          fi
+          echo "Both release artifacts present:"
+          ls -la "$JAR" "$SOURCES_JAR"
 
       - name: Generate release body
         run: |
-          cat << 'RELEASE_BODY' > release_body.md
-          ## What's New in v${{ needs.build.outputs.mod_version }}
-
-          ${{ steps.changelog.outputs.changelog }}
-
-          ## Compatibility
-
-          - **Minecraft:** ${{ needs.build.outputs.minecraft_version }}
-          - **Fabric Loader:** ${{ needs.build.outputs.loader_version }}+
-          - **Fabric API:** ${{ needs.build.outputs.fabric_api_version }}
-          - **Java:** 25+
-
-          ## Build Artifacts
-
-          - `killstats-${{ needs.build.outputs.mod_version }}.jar` - Main mod file (download this)
-          - `killstats-${{ needs.build.outputs.mod_version }}-sources.jar` - Source code
-
-          ## Recent Commits
-
-          ${{ steps.commits.outputs.commits }}
-
-          ---
-
-          **Installation:** Download the main JAR file and place it in your mods folder along with Fabric API.
-
-          For detailed installation instructions, see the [README](https://github.com/DennisTheGamer/killstats/blob/mc26.1/docs/README.md).
-          RELEASE_BODY
+          {
+            echo "## What's New in v${MOD_VERSION}"
+            echo
+            cat changelog_section.md
+            echo
+            echo "## Compatibility"
+            echo
+            echo "- **Minecraft:** ${MC_VERSION}"
+            echo "- **Mod loader:** Fabric"
+            echo "- **Fabric Loader:** ${LOADER_VERSION}+"
+            echo "- **Fabric API:** required (built against ${FABRIC_API_VERSION})"
+            echo "- **Java:** 25+"
+            echo
+            echo "## Files"
+            echo
+            echo "- \`$(basename "$JAR")\` - Main mod file (download this)"
+            echo "- \`$(basename "$SOURCES_JAR")\` - Source code"
+            echo
+            echo "## Recent Commits"
+            echo
+            cat commits.md
+            echo
+            echo "---"
+            echo
+            echo "**Installation:** Download the main JAR file and place it in your mods folder along with Fabric API."
+            echo
+            echo "For detailed installation instructions, see the [README](https://github.com/dennisthegamer/KillStats/blob/${GITHUB_REF_NAME}/README.md)."
+          } > release_body.md
+          cat release_body.md
 
       - name: Create Release
         uses: andelf/nightly-release@main
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
-          tag_name: v${{ needs.build.outputs.mod_version }}-mc${{ needs.build.outputs.minecraft_version }}
+          tag_name: ${{ needs.build.outputs.tag_name }}
           name: KillStats v${{ needs.build.outputs.mod_version }} (MC ${{ needs.build.outputs.minecraft_version }})
           prerelease: false
           body_path: release_body.md
           files: |
-            build/libs/killstats-*.jar
+            ${{ env.JAR }}
+            ${{ env.SOURCES_JAR }}
